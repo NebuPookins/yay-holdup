@@ -2,8 +2,8 @@
 
 An LLM malware scanner for the [yay](https://github.com/Jguer/yay) AUR helper.
 It uses yay v13's Lua hook API to intercept every AUR package *after* its
-PKGBUILD is fetched but *before* anything runs, sends the build script to an
-LLM, and blocks the install if the verdict is anything other than "safe".
+git repo is fetched but *before* anything runs, sends every file in that repo to
+an LLM, and blocks the install if the verdict is anything other than "safe".
 
 ```
 $ yay -S some-aur-package
@@ -27,7 +27,7 @@ error: holdup: sketchy-package -> UNSAFE. install() curls a binary and runs it a
 
 - **yay v13+** (the Lua hook API is new in v13.0.0; `require()` support is in
   v13.0.1)
-- **curl** on `PATH`
+- **git** and **curl** on `PATH`
 - A **Claude** or **DeepSeek** API key
 - A **Lua** interpreter (any 5.x) to run the CLI directly — the hook itself
   needs none, since yay embeds its own
@@ -70,25 +70,46 @@ trusting it:
 ./holdup.lua some-aur-package
 ```
 
-It fetches the package's `PKGBUILD` and `.SRCINFO`, runs the LLM analysis,
-prints the verdict, and exits non-zero (1) when blocked, zero (0) when safe — so
+It shallow-clones the package's AUR git repo into a temporary directory, runs
+the LLM analysis on it, prints the verdict, and exits non-zero (1) when blocked, zero (0) when safe — so
 you can script against it.
 
 ## How it works
 
 1. yay loads `init.lua`, which `require`s this module.
 2. `holdup` registers an **`AURPreInstall`** hook.
-3. For each AUR package base, the hook reads the `PKGBUILD` (provided by the
-   event) and `.SRCINFO` (from `srcinfo_path`), sends them to the configured
-   LLM, and parses a `{"verdict": …, "summary": …}` response.
+3. For each AUR package base, the hook reads every file git tracks in the
+   package's checkout (`PKGBUILD`, `.SRCINFO`, `.install` scriptlets, patches,
+   helper scripts, units, …), sends them to the configured LLM, and parses a `{"verdict": …, "summary": …}` response.
 4. **`safe`** → returns normally and the install proceeds. Anything else calls
    **`yay.abort(...)`**, which stops yay before the clean/diff/edit menus,
    source downloads, or build.
 
-`AURPreInstall` was chosen deliberately: it runs after the PKGBUILD is fetched
-but before `makepkg` ever executes it, and the PKGBUILD is where AUR malware
-lives (malicious `source=` URLs, `build()`/`install()` functions that download
-and run payloads).
+`AURPreInstall` was chosen deliberately: it runs after the AUR repo is fetched
+but before `makepkg` ever executes anything in it. AUR malware lives in the
+PKGBUILD (malicious `source=` URLs, `build()`/`package()` functions that download
+and run payloads), and also in the files beside it, such as `.install`
+scriptlets, which run as root.
+
+What gets sent:
+
+- Text files are sent in full. Bytes that are not valid UTF-8 are shown as `\xNN`.
+- Mostly-text files that contain NUL bytes are sent too, with the NULs shown as
+  `\x00`, so that a stray NUL can't hide a file.
+- `PKGBUILD` and `.install` files are always sent in full.
+- For other binary files (NUL bytes and mostly non-text), only the readable
+  strings inside are sent.
+- Symlinks (with their target, which is never followed) and git submodules are
+  listed without contents.
+- Untracked files in yay's cache (downloaded tarballs, `src/`, `pkg/`) are
+  ignored.
+
+**Size limit:** if the contents to send total more than 400 KB (409600 bytes),
+holdup does not truncate them (malware could hide past the cut). It blocks the
+package as `UNSCANNABLE`. The same goes for a package too large for the chosen
+model, a tracked file that can't be read, or one that has been deleted or changed
+type since checkout. `on_error = warn` does not apply here, because the package's
+author controls these conditions and could use them to skip the scan.
 
 ## Configuration (`holdup.conf`)
 
@@ -103,7 +124,7 @@ on_error = abort           # abort | warn
 - **`model_id`** — override the concrete model. Defaults to `claude-opus-5`
   (Claude) or `deepseek-chat` (DeepSeek). For cheaper per-install scanning you
   might set `claude-sonnet-5` or `claude-haiku-4-5`.
-- **`on_error`** — what to do when the LLM call itself fails (network, auth,
+- **`on_error`** — what to do when the LLM can't give a verdict (network, auth,
   rate limit). Default `abort` (fail closed). Set `warn` to log a warning and
   proceed instead.
 
@@ -114,7 +135,9 @@ on_error = abort           # abort | warn
 | `safe`                | proceed                           |
 | `unsafe`              | abort                             |
 | `suspicious`          | abort (not "safe", so blocked)    |
-| unparseable / API error | abort (unless `on_error = warn`) |
+| nothing (API unavailable) | abort (unless `on_error = warn`) |
+| a refusal, or a reply with no readable verdict | abort, whatever `on_error` says |
+| package can't be fully scanned | abort, whatever `on_error` says |
 
 Security-critical scanning is fail-closed by design: if holdup can't say "safe"
 with confidence, it doesn't install.
@@ -123,9 +146,13 @@ with confidence, it doesn't install.
 
 This is an LLM judgment, not a deterministic signature scanner, so it can miss
 novel malware (false negatives) and flag unusual-but-legitimate packages (false
-positives). It scans only the **PKGBUILD + `.SRCINFO`**, not the source
-tarballs a package downloads. Treat it as one layer of defense, not the whole
+positives). It scans **all files in the package's AUR git repo**, but still not
+the sources the package downloads (tarballs, upstream git repos). Treat it as one layer of defense, not the whole
 defense.
+
+**All tracked files of every AUR package you install are sent to your LLM
+provider.** For packages you keep in a private repo and build through yay, that
+includes anything committed to them.
 
 In particular, **this is not a replacement for manually inspecting the AUR
 package yourself.** It's an additional check that might help you catch things
