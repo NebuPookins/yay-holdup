@@ -2,8 +2,10 @@
 
 An LLM malware scanner for the [yay](https://github.com/Jguer/yay) AUR helper.
 It uses yay v13's Lua hook API to intercept every AUR package *after* its
-git repo is fetched but *before* anything runs, sends every file in that repo to
-an LLM, and blocks the install if the verdict is anything other than "safe".
+git repo is fetched but *before* anything runs, has an LLM review the files in
+that repo, and blocks the install if the verdict is anything other than "safe".
+After the first review, only what has changed is sent again (see
+[Rescanning](#rescanning)).
 
 ```
 $ yay -S some-aur-package
@@ -27,7 +29,7 @@ error: holdup: sketchy-package -> UNSAFE. install() curls a binary and runs it a
 
 - **yay v13+** (the Lua hook API is new in v13.0.0; `require()` support is in
   v13.0.1)
-- **git** and **curl** on `PATH`
+- **git**, **curl** and **sha256sum** (coreutils) on `PATH`
 - A **Claude** or **DeepSeek** API key
 - A **Lua** interpreter (any 5.x) to run the CLI directly — the hook itself
   needs none, since yay embeds its own
@@ -72,7 +74,8 @@ trusting it:
 
 It shallow-clones the package's AUR git repo into a temporary directory, runs
 the LLM analysis on it, prints the verdict, and exits non-zero (1) when blocked, zero (0) when safe — so
-you can script against it.
+you can script against it. It shares the hook's review records, so use
+`./holdup.lua --full some-aur-package` to have every file sent regardless.
 
 ## How it works
 
@@ -80,7 +83,9 @@ you can script against it.
 2. `holdup` registers an **`AURPreInstall`** hook.
 3. For each AUR package base, the hook reads every file git tracks in the
    package's checkout (`PKGBUILD`, `.SRCINFO`, `.install` scriptlets, patches,
-   helper scripts, units, …), sends them to the configured LLM, and parses a `{"verdict": …, "summary": …}` response.
+   helper scripts, units, …), sends them to the configured LLM (only what needs
+   another look, if the package was reviewed before), and parses a
+   `{"verdict": …, "summary": …}` response.
 4. **`safe`** → returns normally and the install proceeds. Anything else calls
    **`yay.abort(...)`**, which stops yay before the clean/diff/edit menus,
    source downloads, or build.
@@ -91,7 +96,7 @@ PKGBUILD (malicious `source=` URLs, `build()`/`package()` functions that downloa
 and run payloads), and also in the files beside it, such as `.install`
 scriptlets, which run as root.
 
-What gets sent:
+What gets sent on a first or full scan:
 
 - Text files are sent in full. Bytes that are not valid UTF-8 are shown as `\xNN`.
 - Mostly-text files that contain NUL bytes are sent too, with the NULs shown as
@@ -110,6 +115,41 @@ package as `UNSCANNABLE`. The same goes for a package too large for the chosen
 model, a tracked file that can't be read, or one that has been deleted or changed
 type since checkout. `on_error = warn` does not apply here, because the package's
 author controls these conditions and could use them to skip the scan.
+
+## Rescanning
+
+After a `safe` verdict, holdup records what was reviewed in
+`$XDG_STATE_HOME/holdup/<pkgbase>.reviewed` (default
+`~/.local/state/holdup/`): a SHA-256 of each file's raw bytes, path, kind and
+executable bit, and of the lines in other files (and symlink targets) that mention
+its name, plus the
+summary. No other verdict is ever recorded. `unsafe`, `suspicious` or
+`UNSCANNABLE` deletes the earlier record, so the next scan is a full one; an API
+outage leaves it as it was.
+
+On the next scan of that package:
+
+- If no file was added, removed or changed, it is `safe` without an API call.
+- Otherwise `PKGBUILD`, every `.install` file, and every file that is new,
+  changed, or mentioned differently is sent. The other files are only listed by
+  name, marked as unchanged.
+- If the model says `suspicious` with files left out, for instance because an
+  unchanged file is now used differently, the package is scanned once more with
+  every file shown, and that verdict counts. (If the API can't be reached for
+  that second scan, the package stays blocked as suspicious, even with
+  `on_error = warn`.)
+
+Everything is sent again if the provider, model or review prompt changed, the
+record is unreadable or corrupt, or the package is too big to keep track of: more
+than 500 files, 32 MB in total, or an extreme number of files naming each other
+(nothing is recorded for those). To reset a package, delete its `.reviewed` file or run
+`./holdup.lua --full <pkgname>`.
+
+**The tradeoff:** a file can be planted looking harmless in one update and
+misused in a later one. It is then shown again only if the lines mentioning its
+name change, or the model asks for it. Indirect references (globs, names built
+at run time) change no such line, so they rely on the model noticing and asking.
+If that matters more to you than API cost, scan with `--full`.
 
 ## Configuration (`holdup.conf`)
 
@@ -146,7 +186,8 @@ with confidence, it doesn't install.
 
 This is an LLM judgment, not a deterministic signature scanner, so it can miss
 novel malware (false negatives) and flag unusual-but-legitimate packages (false
-positives). It scans **all files in the package's AUR git repo**, but still not
+positives). It reviews **all files in the package's AUR git repo** (unchanged ones
+only the first time, see [Rescanning](#rescanning)), but still not
 the sources the package downloads (tarballs, upstream git repos). Treat it as one layer of defense, not the whole
 defense.
 

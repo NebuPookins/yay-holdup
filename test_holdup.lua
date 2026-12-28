@@ -42,6 +42,9 @@ assert(TMP:sub(1, 1) == "/", "mktemp -d failed")
 
 local quote = m.sh_quote
 
+-- Review records must never reach the user's real state directory.
+m.state_dir = function() return TMP .. "/state" end
+
 local function sh(cmd)
   local out = capture("{ " .. cmd .. "; } >/dev/null 2>&1 && echo OK")
   assert(out == "OK\n", "command failed: " .. cmd)
@@ -669,6 +672,9 @@ yay = {
   abort = function(msg) captured.abort_msg = msg end,
 }
 local m2 = dofile("holdup.lua")  -- registers the hook, returns its module table
+local m2_analyze = m2.analyze
+-- No records here: every run below must reach the stubbed analyze.
+m2.state_dir = function() return nil end
 
 ok(captured.info ~= nil and captured.info:find("holdup", 1, true) ~= nil,
   "register_hook logs that it was called on load")
@@ -722,6 +728,384 @@ for _, case in ipairs(bad_dirs) do
       return { provider = "claude", api_key = "k", on_error = on_error }
     end
     ok(run_hook(case.dir) ~= nil, "hook aborts with on_error=" .. on_error .. " on " .. case.name)
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- Remembering what was reviewed (through the hook and the CLI, API stubbed)
+-- ---------------------------------------------------------------------------
+do
+  local states = 0
+  local function new_state()
+    states = states + 1
+    local dir = TMP .. "/review-state" .. states
+    m2.state_dir = function() return dir end
+    return dir
+  end
+
+  local function reply(verdict)
+    return 200, '{"content":[{"type":"tool_use","input":{"verdict":"' .. verdict
+        .. '","summary":"SUMMARY-' .. verdict .. '"}}],"stop_reason":"tool_use"}'
+  end
+
+  local cfg_now
+  m2.parse_config_file = function() return cfg_now end
+  m2.analyze = m2_analyze
+  local function reset_cfg() cfg_now = { provider = "claude", api_key = "k", on_error = "abort" } end
+  reset_cfg()
+
+  -- Run the hook on dir; each request gets the next of `replies` ("safe" once
+  -- they run out). Returns the request bodies and the abort message, if any.
+  local function review(dir, replies, pkgbase)
+    local bodies = {}
+    m2.http_post = function(_, _, body)
+      bodies[#bodies + 1] = body
+      local next_reply = (replies or {})[#bodies] or "safe"
+      if next_reply == "outage" then return 503, "down" end
+      if next_reply == "garbage" then return 200, "no verdict here" end
+      return reply(next_reply)
+    end
+    captured.abort_msg = nil
+    captured.AURPreInstall({ match = pkgbase or "demo", data = { dir = dir } })
+    return bodies, captured.abort_msg
+  end
+
+  -- Run the CLI on dir, answering every request with verdict ("safe" if nil).
+  -- Returns the request bodies and the exit code.
+  local function cli(dir, args, verdict)
+    local bodies, exit_code = {}, nil
+    local real_exit, real_fetch = os.exit, m2.scan_aur
+    os.exit = function(code) exit_code = code; error("__exit__") end
+    m2.scan_aur = function() return { files = m2.scan_dir(dir) } end
+    m2.http_post = function(_, _, body)
+      bodies[#bodies + 1] = body
+      return reply(verdict or "safe")
+    end
+    pcall(m2.main, args)
+    os.exit, m2.scan_aur = real_exit, real_fetch
+    return bodies, exit_code
+  end
+
+  local function commit(dir)
+    git(dir, "add -A")
+    git(dir, "commit -q --allow-empty -m change")
+  end
+  local function change(dir, path, content)
+    write_file(dir .. "/" .. path, content)
+    commit(dir)
+  end
+
+  local junk = string.rep("\1\0", 100)
+  local function package_repo()
+    return make_repo({
+      PKGBUILD = "PKGBUILD-BODY\nsource=(a.patch b.patch)",
+      ["demo.install"] = "INSTALL-BODY",
+      ["a.patch"] = "PATCH-A-V1",
+      ["b.patch"] = "PATCH-B-V1",
+      ["blob.bin"] = junk .. "BLOB-STRINGS\0\2",
+      ["run.sh"] = "RUN-BODY",
+    })
+  end
+  local everything = { "PKGBUILD-BODY", "INSTALL-BODY", "PATCH-A-V1", "PATCH-B-V1", "BLOB-STRINGS", "RUN-BODY" }
+  local function has_all(body, markers)
+    for _, marker in ipairs(markers) do
+      if not has(body, marker) then return false end
+    end
+    return true
+  end
+
+  new_state()
+  local dir = package_repo()
+  local bodies, aborted = review(dir)
+  ok(#bodies == 1 and not aborted and has_all(bodies[1], everything), "first scan sends everything")
+  captured.info = nil
+  bodies, aborted = review(dir)
+  ok(#bodies == 0 and not aborted, "an unchanged package is safe without a request")
+  ok(has(captured.info, "SAFE") and has(captured.info, "SUMMARY-safe"),
+    "the unchanged verdict quotes the earlier summary")
+
+  change(dir, "a.patch", "PATCH-A-V2")
+  bodies, aborted = review(dir)
+  ok(#bodies == 1 and not aborted, "a changed package is scanned again")
+  ok(has_all(bodies[1], { "PATCH-A-V2", "PKGBUILD-BODY", "INSTALL-BODY" }),
+    "the changed file, PKGBUILD and .install are sent")
+  ok(not has(bodies[1], "PATCH-B-V1") and not has(bodies[1], "RUN-BODY")
+    and not has(bodies[1], "BLOB-STRINGS"), "unchanged contents are not sent")
+  ok(has(bodies[1], "b.patch") and has(bodies[1], "run.sh") and has(bodies[1], "blob.bin"),
+    "unchanged files are still listed")
+  eq(#review(dir), 0, "a partial scan judged safe is recorded")
+
+  change(dir, "new.conf", "NEW-BODY")
+  bodies = review(dir)
+  ok(#bodies == 1 and has(bodies[1], "NEW-BODY") and not has(bodies[1], "PATCH-B-V1"),
+    "a new file is sent")
+
+  os.remove(dir .. "/new.conf")
+  commit(dir)
+  bodies = review(dir)
+  ok(#bodies == 1 and has(bodies[1], "PKGBUILD-BODY"), "a removed file is not treated as identical")
+  eq(#review(dir), 0, "the record then describes the current files")
+
+  sh("chmod +x " .. quote(dir .. "/run.sh"))
+  commit(dir)
+  bodies = review(dir)
+  ok(#bodies == 1 and has(bodies[1], "RUN-BODY") and not has(bodies[1], "PATCH-B-V1"),
+    "a changed executable bit re-sends the file")
+
+  change(dir, "blob.bin", junk .. "BLOB-STRINGS\0\3")
+  bodies = review(dir)
+  ok(#bodies == 1 and has(bodies[1], "BLOB-STRINGS"),
+    "a change in a binary's unreadable bytes is detected")
+
+  -- The line naming b.patch changes, so how it is used may have changed.
+  change(dir, "PKGBUILD", "PKGBUILD-BODY\nsource=(a.patch)\nbash b.patch")
+  bodies = review(dir)
+  ok(#bodies == 1 and has(bodies[1], "PATCH-B-V1") and not has(bodies[1], "RUN-BODY"),
+    "a changed mention re-sends the file")
+
+  change(dir, "new.sh", "source ./run.sh")
+  bodies = review(dir)
+  ok(#bodies == 1 and has(bodies[1], "RUN-BODY"), "a new mention in another file re-sends the file")
+
+  -- Nothing but a safe verdict is ever recorded.
+  for _, verdict in ipairs({ "unsafe", "suspicious", "outage", "garbage" }) do
+    new_state()
+    local fresh = package_repo()
+    local _, first = review(fresh, { verdict })
+    local again = review(fresh)
+    ok(first ~= nil and #again == 1 and has_all(again[1], everything), verdict .. " is never recorded")
+
+    change(fresh, "a.patch", "PATCH-A-V2")
+    review(fresh, { verdict, verdict })
+    local after = review(fresh)
+    ok(#after == 1 and has(after[1], "PATCH-A-V2")
+      and has(after[1], "PATCH-B-V1") == (verdict ~= "outage"),
+      verdict .. (verdict == "outage" and " leaves an earlier record in place"
+        or " makes the next scan a full one"))
+  end
+
+  -- A package that --full finds unsafe must not pass later for being unchanged.
+  new_state()
+  dir = package_repo()
+  review(dir)
+  cli(dir, { "--full", "demo" }, "unsafe")
+  bodies, aborted = review(dir, { "unsafe" })
+  ok(#bodies == 1 and aborted ~= nil, "an unsafe --full scan cancels the earlier safe review")
+
+  -- A different model or prompt means the earlier review doesn't count.
+  new_state()
+  dir = package_repo()
+  review(dir)
+  cfg_now.model_id = "another-model"
+  bodies = review(dir)
+  ok(#bodies == 1 and has_all(bodies[1], everything), "a model change forces a full scan")
+  local prompt_before = m2.SYSTEM_PROMPT
+  m2.SYSTEM_PROMPT = prompt_before .. " Be stricter."
+  bodies = review(dir)
+  ok(#bodies == 1 and has_all(bodies[1], everything), "a prompt change forces a full scan")
+  m2.SYSTEM_PROMPT = prompt_before
+  reset_cfg()
+
+  local state = new_state()
+  review(dir)
+  for _, garbage in ipairs({ "", "garbage", "holdup-reviewed\0001\0" }) do
+    write_file(state .. "/demo.reviewed", garbage)
+    captured.warn = nil
+    bodies, aborted = review(dir)
+    ok(#bodies == 1 and not aborted and has_all(bodies[1], everything) and captured.warn ~= nil,
+      "a corrupt record is warned about and forces a full scan")
+  end
+  local f = assert(io.open(state .. "/demo.reviewed", "rb"))
+  local record = f:read("*a")
+  f:close()
+  write_file(state .. "/demo.reviewed", record:sub(1, -10))
+  bodies = review(dir)
+  ok(#bodies == 1 and has_all(bodies[1], everything), "a truncated record forces a full scan")
+  eq(capture("stat -c %a " .. quote(state)), "700\n", "the state directory is private")
+
+  write_file(TMP .. "/not-a-dir", "")
+  m2.state_dir = function() return TMP .. "/not-a-dir/holdup" end
+  captured.warn = nil
+  bodies, aborted = review(dir)
+  ok(#bodies == 1 and not aborted and captured.warn ~= nil, "an unwritable state dir keeps a safe verdict")
+  bodies, aborted = review(dir, { "unsafe" })
+  ok(#bodies == 1 and aborted ~= nil, "an unwritable state dir keeps an unsafe verdict")
+
+  state = new_state()
+  bodies = review(dir, nil, "../escape")
+  eq(#review(dir, nil, "../escape"), 1, "no record is kept for an invalid package name")
+  eq(capture("test -e " .. quote(state) .. " || echo none"), "none\n", "and nothing is written for it")
+
+  -- A suspicious partial scan is redone once, in full.
+  local function partial_repo()
+    new_state()
+    local repo = package_repo()
+    review(repo)
+    change(repo, "a.patch", "PATCH-A-V2")
+    return repo
+  end
+  dir = partial_repo()
+  bodies, aborted = review(dir, { "suspicious", "safe" })
+  ok(#bodies == 2 and not aborted and has_all(bodies[2], { "PATCH-A-V2", "PATCH-B-V1", "RUN-BODY" }),
+    "suspicious with files left out is rescanned in full")
+  eq(#review(dir), 0, "a safe full rescan is recorded")
+
+  dir = partial_repo()
+  bodies, aborted = review(dir, { "suspicious", "suspicious", "safe" })
+  ok(#bodies == 2 and aborted and has(aborted, "SUSPICIOUS"), "the full rescan's verdict is final")
+
+  dir = partial_repo()
+  bodies, aborted = review(dir, { "suspicious", "unsafe" })
+  ok(#bodies == 2 and aborted and has(aborted, "UNSAFE"), "the full rescan can find it unsafe")
+
+  dir = partial_repo()
+  cfg_now.on_error = "warn"
+  bodies, aborted = review(dir, { "suspicious", "outage" })
+  ok(#bodies == 2 and aborted and has(aborted, "SUSPICIOUS"),
+    "on_error=warn does not wave through a suspicion whose rescan failed")
+  reset_cfg()
+
+  for _, verdict in ipairs({ "unsafe", "garbage" }) do
+    dir = partial_repo()
+    bodies, aborted = review(dir, { verdict })
+    ok(#bodies == 1 and aborted, verdict .. " with files left out is not rescanned")
+  end
+
+  -- Odd filenames survive the record.
+  new_state()
+  dir = make_repo({ PKGBUILD = "x", ["new\nline"] = "ODD-A", ["tab\there"] = "ODD-B",
+    ["with space"] = "ODD-C", ["uni\195\169"] = "ODD-D" })
+  review(dir)
+  eq(#review(dir), 0, "odd filenames round trip through the record")
+  change(dir, "tab\there", "ODD-B2")
+  bodies = review(dir)
+  ok(#bodies == 1 and has(bodies[1], "ODD-B2") and not has(bodies[1], "ODD-A")
+    and not has(bodies[1], "ODD-C"), "only the changed odd file is re-sent")
+
+  -- Symlinks and submodules are identified by where they point.
+  new_state()
+  dir = make_repo({ PKGBUILD = "x" }, function(d) sh("ln -s one " .. quote(d .. "/link")) end)
+  review(dir)
+  sh("ln -sfn two " .. quote(dir .. "/link"))
+  commit(dir)
+  eq(#review(dir), 1, "a retargeted symlink is noticed")
+  change(dir, "data.txt", "DATA-BODY")
+  change(dir, "other.txt", "OTHER-BODY")
+  review(dir)
+  sh("ln -s data.txt " .. quote(dir .. "/helper"))
+  commit(dir)
+  bodies = review(dir)
+  ok(#bodies == 1 and has(bodies[1], "DATA-BODY") and not has(bodies[1], "OTHER-BODY"),
+    "a new symlink to a file re-sends the file")
+
+  -- Too many files to record: scanned in full every time.
+  new_state()
+  local limit = m2.MAX_RECORDED_FILES
+  m2.MAX_RECORDED_FILES = 2
+  dir = package_repo()
+  review(dir)
+  bodies = review(dir)
+  ok(#bodies == 1 and has_all(bodies[1], everything), "a package over the file limit is always sent in full")
+  m2.MAX_RECORDED_FILES = limit
+
+  -- The same goes for packages that would take too much memory or time to track.
+  for _, name in ipairs({ "MAX_RECORDED_BYTES", "MAX_MENTION_COST" }) do
+    new_state()
+    local real_limit = m2[name]
+    m2[name] = 20
+    review(dir)
+    bodies, aborted = review(dir)
+    ok(#bodies == 1 and not aborted and has_all(bodies[1], everything),
+      "a package over " .. name .. " is always sent in full")
+    m2[name] = real_limit
+  end
+  do
+    new_state()
+    local crowded = { PKGBUILD = "x", ["names.txt"] = string.rep("abcdefghijklmnopqrstuvwxyz\n", 15000) }
+    for c in ("abcdefghijklmnopqrstuvwxyz"):gmatch(".") do crowded[c] = "x" end
+    local started = os.time()
+    bodies, aborted = review(make_repo(crowded))
+    ok(#bodies == 1 and not aborted and os.time() - started < 20,
+      "many files with a short, often mentioned name don't stall the scan")
+  end
+
+  if io.open("/dev/full", "rb") then
+    -- A full temp filesystem must not give changed files the digest of an empty one.
+    -- In a subprocess with a time limit, as reading /dev/full back never ends.
+    write_file(TMP .. "/full.lua", [[
+      _HOLDUP_LIBRARY = true
+      local h = dofile("holdup.lua")
+      local make_temp_dir = h.make_temp_dir
+      h.make_temp_dir = function()
+        local d = assert(make_temp_dir())
+        os.execute("ln -s /dev/full " .. d .. "/f1; ln -s /dev/full " .. d .. "/f2")
+        return d
+      end
+      local digests, err = h.hash_strings({ "one", "two" })
+      io.write(digests == nil and err ~= nil and "error reported" or "no error")
+    ]])
+    eq(capture("timeout 10 " .. LUA .. " " .. quote(TMP .. "/full.lua")), "error reported",
+      "a full disk is a hashing error")
+  end
+
+  -- Failing to hash must neither skip the scan nor change its verdict.
+  new_state()
+  local real_hash = m2.hash_strings
+  review(dir)
+  m2.hash_strings = function() return nil, "no sha256sum" end
+  bodies, aborted = review(dir, { "unsafe" })
+  ok(#bodies == 1 and has_all(bodies[1], everything) and aborted ~= nil,
+    "if hashing fails the package is scanned in full")
+  m2.hash_strings = real_hash
+  bodies, aborted = review(dir, { "unsafe" })
+  ok(#bodies == 1 and aborted ~= nil, "an unsafe verdict cancels the earlier review even if hashing failed")
+
+  -- An undeletable record must not keep vouching for the package.
+  state = new_state()
+  dir = package_repo()
+  review(dir)
+  sh("chmod 500 " .. quote(state))
+  cli(dir, { "--full", "demo" }, "unsafe")
+  eq(#review(dir), 1, "an unsafe verdict cancels a record in a read-only directory")
+  sh("chmod 700 " .. quote(state))
+  review(dir)
+  sh("chmod 400 " .. quote(state .. "/demo.reviewed") .. "; chmod 500 " .. quote(state))
+  change(dir, "a.patch", "PATCH-A-V2")
+  bodies, aborted = review(dir, { "unsafe" })
+  ok(aborted and has(aborted, "UNSAFE") and has(aborted, "demo.reviewed"),
+    "if a record can't be cancelled at all, the blocking message says so")
+  sh("chmod 700 " .. quote(state))
+
+  -- So does a package that can no longer be scanned.
+  new_state()
+  dir = package_repo()
+  review(dir)
+  sh("mv " .. quote(dir .. "/run.sh") .. " " .. quote(dir .. "/away"))
+  bodies, aborted = review(dir)
+  ok(#bodies == 0 and aborted ~= nil, "a package that can't be scanned is blocked")
+  sh("mv " .. quote(dir .. "/away") .. " " .. quote(dir .. "/run.sh"))
+  bodies = review(dir)
+  ok(#bodies == 1 and has_all(bodies[1], everything), "and is scanned in full afterwards")
+
+  -- CLI: --full ignores the record, but still saves one.
+  new_state()
+  dir = package_repo()
+  review(dir)
+  local exit_code
+  bodies, exit_code = cli(dir, { "demo" })
+  ok(#bodies == 0 and exit_code == 0, "the CLI shares the hook's records")
+  bodies, exit_code = cli(dir, { "--full", "demo" })
+  ok(#bodies == 1 and has_all(bodies[1], everything) and exit_code == 0, "--full sends everything")
+  change(dir, "a.patch", "PATCH-A-V2")
+  cli(dir, { "--full", "demo" })
+  eq(#cli(dir, { "demo" }), 0, "--full records a safe verdict")
+  bodies, exit_code = cli(dir, { "--full" })
+  eq(exit_code, 2, "--full without a package name is an error")
+  bodies, exit_code = cli(dir, { "demo", "--full" })
+  ok(#bodies == 1 and exit_code == 0, "--full works after the package name too")
+  for _, args in ipairs({ { "demo", "other" }, { "demo", "--ful" }, { "--full", "demo", "other" } }) do
+    bodies, exit_code = cli(dir, args)
+    ok(#bodies == 0 and exit_code == 2, "unexpected arguments are an error")
   end
 end
 
